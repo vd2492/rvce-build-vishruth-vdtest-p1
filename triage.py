@@ -1,6 +1,7 @@
 """Decides the next action for each shipment. Rule numbers refer to ASSUMPTIONS.md."""
 
 import csv
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -26,16 +27,34 @@ def normalise(outcome):
     return outcome.strip().upper().replace(" ", "_")
 
 
+def parse_when(text):
+    try:
+        return datetime.strptime(text.strip(), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None  # rule 16
+
+
+def parse_amount(text):
+    """The amount as a number, or None if it is blank or not a valid amount."""
+    try:
+        amount = float(text)
+    except ValueError:
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
 def load_attempts(path=DATA_FILE):
     with open(path, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     attempts, seen = [], set()
     for row in rows:
+        # a short or long line must not stop the page from loading
+        row = {name: value or "" for name, value in row.items() if name is not None}
         key = tuple(row.values())
         if key in seen:  # rule 10
             continue
         seen.add(key)
-        row["when"] = datetime.strptime(row["attempted_at"].strip(), "%Y-%m-%d %H:%M")
+        row["when"] = parse_when(row["attempted_at"])
         row["code"] = normalise(row["outcome"])
         attempts.append(row)
     return attempts
@@ -66,7 +85,7 @@ def decide(history):
     unknown = [c for c in codes if c not in REASON_TEXT]
     if unknown:  # rule 7
         return ESCALATE, f"Unrecognised outcome {unknown[-1]} on {day(latest['when'])}", True
-    if "DAMAGED" in codes:  # given rule: damaged parcels go to support
+    if "DAMAGED" in codes:  # rule 15
         return ESCALATE, f"Parcel damaged: {story}", False
 
     code = latest["code"]
@@ -89,9 +108,12 @@ def notes_for(history, action, newest):
         notes.append(f"no attempt since {day(latest['when'])}")  # rule 12
     if len({(a["payment_mode"], a["cod_amount"]) for a in history}) > 1:  # rule 13
         notes.append("payment details changed, verify before collecting")
-    amount = latest["cod_amount"].strip()
-    if latest["payment_mode"] == "COD" and amount and float(amount) == 0:  # rule 14
-        notes.append("COD amount is 0, verify")
+    if latest["payment_mode"] == "COD":
+        amount = parse_amount(latest["cod_amount"])
+        if amount is None:  # rule 16
+            notes.append("COD amount is invalid, verify")
+        elif amount == 0:  # rule 14
+            notes.append("COD amount is 0, verify")
     cities = {a["hub"].split("-")[0] for a in history if a["hub"].strip()}
     if len(cities) > 1:  # rule 9
         notes.append("attempts logged in more than one city")
@@ -101,18 +123,23 @@ def notes_for(history, action, newest):
 def triage(path=DATA_FILE):
     """One result per shipment that is not delivered, sorted by shipment ID."""
     attempts = load_attempts(path)
-    newest = max((a["when"] for a in attempts), default=None)
+    newest = max((a["when"] for a in attempts if a["when"]), default=None)
     shipments = {}
     for attempt in attempts:
         shipments.setdefault(attempt["shipment_id"], []).append(attempt)
 
     results = []
     for shipment_id, history in sorted(shipments.items()):
-        history.sort(key=lambda a: a["when"])  # rule 1
+        unreadable = [a["attempted_at"] for a in history if a["when"] is None]
+        # rule 1; rows with unreadable dates go first, so a readable one counts as latest
+        history.sort(key=lambda a: a["when"] or datetime.min)
         latest = history[-1]
-        if latest["code"] == "DELIVERED":  # rule 2
+        if unreadable:  # rule 16: the order is unknown, so even "delivered" is not trusted
+            action, reason, flagged = ESCALATE, f"Unreadable attempt date '{unreadable[0]}'", True
+        elif latest["code"] == "DELIVERED":  # rule 2
             continue
-        action, reason, flagged = decide(history)
+        else:
+            action, reason, flagged = decide(history)
         results.append(
             {
                 "shipment_id": shipment_id,
